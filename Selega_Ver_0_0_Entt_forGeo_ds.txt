@@ -1,0 +1,1365 @@
+// ==UserScript==
+// @name         Selega,Ver.0.0-Entt forGeo ds
+// @namespace    local.geofs.selega
+// @version      1.3.0
+// @description  GeoFS（3.9 / 4.0）に遠州鉄道2000形風塗装の日野セレガを追加します。
+// @match        https://geo-fs.com/geofs.php*
+// @match        https://*.geo-fs.com/geofs.php*
+// @match        https://3.geo-fs.com/*
+// @icon         https://www.google.com/s2/favicons?sz=64&domain=geo-fs.com
+// @grant        none
+// ==/UserScript==
+
+/*
+ * 使い方
+ *  1. Tampermonkey の「新規スクリプトを作成」で、中身を全部このファイルに置き換えて保存
+ *  2. GeoFS を再読み込みして、Extras → Ground Vehicles → 日野セレガ（遠州鉄道2000形風）を選択
+ *
+ * 操作
+ *  ↑ アクセル　↓ / Space ブレーキ　← → / マウス ハンドル　+ / − アクセル固定　; パーキングブレーキ
+ *  D 前進⇔後退　4 扉　1 / 3 ウインカー　2 ハザード　5 ホーン　C 視点（運転席・客席など）
+ */
+
+(function () {
+    'use strict';
+
+    /* =================================================================
+     *  設定（自由に変えてください）
+     * ================================================================= */
+    const CFG = {
+        name: '日野セレガ（遠州鉄道2000形風）',
+        id: 920001,                 // GeoFSの他の機体と重ならない番号
+        colors: {
+            body: '#c9233a',        // 遠州鉄道風スパニッシュレッド
+            skirt: '#c9233a',       // 下まわりも赤
+            stripe: '#ffffff',      // 白帯
+            seat: '#2c4a6e',        // 座席の生地
+            seatAccent: '#c9a13b',  // 座席の飾り線
+        },
+        sign: '新浜松',              // 白地の方向幕に新浜松を表示
+        topSpeedKmh: 110,           // 最高速度（0 にすると制限なし）
+        reverseSpeedKmh: 15,        // 後退の最高速度
+        enginePowerKw: 280,         // 大きいほど高速域の加速が良くなる
+        driveForceN: 28000,         // 大きいほど発進が力強くなる
+    };
+
+    /* 寸法（m）。X=右, Y=前, Z=上。原点は車体中央の地上約1.05m */
+    const TIRE_R = 0.52;
+    const AXLE_Z = -0.64;
+    const FRONT_Y = 3.55;
+    const REAR_Y = -2.53;
+    const WHEELBASE = FRONT_Y - REAR_Y;     // 6.08
+    const TRACK = 2.04;
+    const MIN_TURN_R = 9;                   // 最小回転半径
+    const MAX_LAT_ACC = 3.0;                // 速いときにハンドルを効きにくくする目安
+    const HANDLE_POS = [0.72, 5.18, 0.64];
+    const DEG = 180 / Math.PI;
+    const RAD = Math.PI / 180;
+
+    const WHEELS = [
+        { key: 'wFL', x: -1.02, vx: -1.10, y: FRONT_Y, steer: 'selegaSteerL', k: 19, d: 4, dual: false },
+        { key: 'wFR', x: 1.02, vx: 1.10, y: FRONT_Y, steer: 'selegaSteerR', k: 19, d: 4, dual: false },
+        { key: 'wRL', x: -1.02, vx: -0.98, y: REAR_Y, steer: null, k: 26, d: 5, dual: true },
+        { key: 'wRR', x: 1.02, vx: 0.98, y: REAR_Y, steer: null, k: 26, d: 5, dual: true },
+    ];
+
+    /* =================================================================
+     *  3Dモデル（コードで組み立てる）
+     *  座標は GeoFS と同じ：X=右、Y=前、Z=上
+     * ================================================================= */
+    // c:色  r:ざらつき  m:金属感  a:不透明度  unlit:影の影響を受けず明るい
+    const MATS = {
+        // 外装
+        body: { c: CFG.colors.body, r: 0.35, m: 0.1 },
+        skirt: { c: CFG.colors.skirt, r: 0.35, m: 0.1 },
+        stripe: { c: CFG.colors.stripe, r: 0.3, m: 0.4 },
+        glass: { c: '#1a2632', r: 0.06, m: 0.4, a: 0.42 },
+        glassFront: { c: '#22313f', r: 0.05, m: 0.3, a: 0.28 },
+        black: { c: '#111214', r: 0.6 },
+        trim: { c: '#26292e', r: 0.5, m: 0.3 },
+        rubber: { c: '#17181a', r: 0.95 },
+        metal: { c: '#c4c8cc', r: 0.35, m: 0.8 },
+        roof: { c: '#d3d2cd', r: 0.6 },
+        plate: { c: '#1f6b43', r: 0.5 },
+        lensOff: { c: '#b9c0c6', r: 0.1, m: 0.5 },
+        amberOff: { c: '#8a5a12', r: 0.3 },
+        redOff: { c: '#6d1114', r: 0.3 },
+        whiteOff: { c: '#a9adb0', r: 0.3 },
+        signBg: { c: '#ffffff', r: 0.25, unlit: true },
+        sign: { c: '#17181a', r: 0.25, unlit: true },
+        // 車内
+        wall: { c: '#cfc9bb', r: 0.85 },
+        pillar: { c: '#97917f', r: 0.75 },
+        ceiling: { c: '#e4e1d8', r: 0.9 },
+        floor: { c: '#47494d', r: 0.95 },
+        aisle: { c: '#7a6752', r: 0.9 },
+        rack: { c: '#bdb7a8', r: 0.6 },
+        rail: { c: '#b8bcc0', r: 0.3, m: 0.7 },
+        curtain: { c: '#8a6d52', r: 1 },
+        seat: { c: CFG.colors.seat, r: 0.95 },
+        seatAccent: { c: CFG.colors.seatAccent, r: 0.9 },
+        seatShell: { c: '#5b5f66', r: 0.6 },
+        cover: { c: '#f4f3ee', r: 0.9 },
+        armrest: { c: '#2b2e33', r: 0.7 },
+        dash: { c: '#2d3035', r: 0.8 },
+        dashTop: { c: '#1b1c1f', r: 0.9 },
+        gauge: { c: '#e8eef2', unlit: true },
+        screen: { c: '#1d3d66', unlit: true },
+        lamp: { c: '#fff0cc', unlit: true },
+        // 点灯しているときの部品
+        amberOn: { c: '#ffab1a', unlit: true },
+        redOn: { c: '#ff2a1f', unlit: true },
+        whiteOn: { c: '#ffffff', unlit: true },
+        headOn: { c: '#fff4cf', unlit: true },
+    };
+
+
+    const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const unit = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const sorted = (list) => [...new Set(list)].sort((a, b) => a - b);
+
+    class Mesh {
+        constructor() { this.groups = {}; }
+        group(m) { return this.groups[m] || (this.groups[m] = { p: [], n: [] }); }
+        tri(m, a, b, c) {
+            const n = cross(sub(b, a), sub(c, a));
+            if (Math.hypot(n[0], n[1], n[2]) < 1e-9) return;
+            const g = this.group(m), u = unit(n);
+            g.p.push(a, b, c);
+            g.n.push(u, u, u);
+        }
+        quad(m, a, b, c, d) { this.tri(m, a, b, c); this.tri(m, a, c, d); }
+        box(m, x0, x1, y0, y1, z0, z1, noBottom) {
+            const p = (i, j, k) => [i ? x1 : x0, j ? y1 : y0, k ? z1 : z0];
+            this.quad(m, p(1, 0, 0), p(1, 1, 0), p(1, 1, 1), p(1, 0, 1));
+            this.quad(m, p(0, 1, 0), p(0, 0, 0), p(0, 0, 1), p(0, 1, 1));
+            this.quad(m, p(1, 1, 0), p(0, 1, 0), p(0, 1, 1), p(1, 1, 1));
+            this.quad(m, p(0, 0, 0), p(1, 0, 0), p(1, 0, 1), p(0, 0, 1));
+            this.quad(m, p(0, 0, 1), p(1, 0, 1), p(1, 1, 1), p(0, 1, 1));
+            if (!noBottom) this.quad(m, p(0, 1, 0), p(1, 1, 0), p(1, 0, 0), p(0, 0, 0));
+        }
+        // yz平面の凸多角形（+X側から見て反時計回り）を x0〜x1 に押し出す
+        prism(m, x0, x1, pts) {
+            const L = pts.map(([y, z]) => [x0, y, z]), R = pts.map(([y, z]) => [x1, y, z]);
+            for (let i = 1; i < pts.length - 1; i++) {
+                this.tri(m, R[0], R[i], R[i + 1]);
+                this.tri(m, L[0], L[i + 1], L[i]);
+            }
+            for (let i = 0; i < pts.length; i++) {
+                const j = (i + 1) % pts.length;
+                this.quad(m, L[i], L[j], R[j], R[i]);
+            }
+        }
+        // 軸 n に垂直な面内の基準ベクトル
+        basis(n) {
+            const s = unit(cross(n, Math.abs(n[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0]));
+            return [s, cross(n, s)];
+        }
+        circle(c, s, w, r, t) {
+            const co = Math.cos(t) * r, si = Math.sin(t) * r;
+            return [c[0] + s[0] * co + w[0] * si, c[1] + s[1] * co + w[1] * si, c[2] + s[2] * co + w[2] * si];
+        }
+        // 円環（r0=0 なら円板）。n の向きが表
+        ring(m, c, n, r0, r1, seg = 20) {
+            const [s, w] = this.basis(n);
+            for (let i = 0; i < seg; i++) {
+                const a = (i / seg) * Math.PI * 2, b = ((i + 1) / seg) * Math.PI * 2;
+                this.quad(m, this.circle(c, s, w, r0, a), this.circle(c, s, w, r1, a), this.circle(c, s, w, r1, b), this.circle(c, s, w, r0, b));
+            }
+        }
+        disc(m, c, n, r, seg = 20) { this.ring(m, c, n, 0, r, seg); }
+        tube(m, a, b, r, seg = 24, caps = true, inward = false) {
+            const u = unit(sub(b, a));
+            const [s, w] = this.basis(u);
+            for (let i = 0; i < seg; i++) {
+                const t0 = (i / seg) * Math.PI * 2, t1 = ((i + 1) / seg) * Math.PI * 2;
+                const p = [this.circle(a, s, w, r, t0), this.circle(a, s, w, r, t1), this.circle(b, s, w, r, t1), this.circle(b, s, w, r, t0)];
+                if (inward) this.quad(m, p[1], p[0], p[3], p[2]);
+                else this.quad(m, p[0], p[1], p[2], p[3]);
+            }
+            if (caps) {
+                this.disc(m, a, [-u[0], -u[1], -u[2]], r, seg);
+                this.disc(m, b, u, r, seg);
+            }
+        }
+        // 2点を結ぶ角棒
+        beam(m, a, b, t) {
+            const u = unit(sub(b, a));
+            const [s, w] = this.basis(u);
+            const h = t / 2;
+            const c = (p, i, j) => [p[0] + (s[0] * i + w[0] * j) * h, p[1] + (s[1] * i + w[1] * j) * h, p[2] + (s[2] * i + w[2] * j) * h];
+            const q = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+            for (let k = 0; k < 4; k++) {
+                const [i1, j1] = q[k], [i2, j2] = q[(k + 1) % 4];
+                this.quad(m, c(a, i1, j1), c(a, i2, j2), c(b, i2, j2), c(b, i1, j1));
+            }
+            this.quad(m, c(b, -1, -1), c(b, 1, -1), c(b, 1, 1), c(b, -1, 1));
+            this.quad(m, c(a, -1, -1), c(a, -1, 1), c(a, 1, 1), c(a, 1, -1));
+        }
+        torus(m, R, r, seg = 28, tseg = 8) {
+            const P = (i, j) => {
+                const th = (i / seg) * Math.PI * 2, ph = (j / tseg) * Math.PI * 2;
+                const d = R + r * Math.cos(ph);
+                return [d * Math.cos(th), d * Math.sin(th), r * Math.sin(ph)];
+            };
+            for (let i = 0; i < seg; i++) for (let j = 0; j < tseg; j++) this.quad(m, P(i, j), P(i + 1, j), P(i + 1, j + 1), P(i, j + 1));
+        }
+        add(other, o) {
+            for (const [m, src] of Object.entries(other.groups)) {
+                const g = this.group(m);
+                for (const p of src.p) g.p.push([p[0] + o[0], p[1] + o[1], p[2] + o[2]]);
+                for (const n of src.n) g.n.push(n);
+            }
+        }
+    }
+
+    /* 車体の断面: [高さz, 半分の幅, 前端y, 後端y, 前の角の丸み, 後ろの角の丸み] */
+    const SECTIONS = [
+        [-0.70, 1.235, 5.95, -5.96, 0.30, 0.18],
+        [-0.62, 1.245, 6.00, -6.00, 0.30, 0.18],
+        [-0.25, 1.245, 6.00, -6.00, 0.30, 0.18],
+        [-0.12, 1.245, 6.00, -6.00, 0.30, 0.18],
+        [0.25, 1.245, 6.00, -6.00, 0.30, 0.18],
+        [0.45, 1.245, 5.99, -6.00, 0.30, 0.18],
+        [0.95, 1.245, 5.90, -6.00, 0.30, 0.18],
+        [1.20, 1.245, 5.85, -5.98, 0.30, 0.18],
+        [2.05, 1.245, 5.68, -5.92, 0.30, 0.18],
+        [2.22, 1.235, 5.62, -5.90, 0.30, 0.18],
+        [2.34, 1.19, 5.48, -5.83, 0.35, 0.22],
+        [2.41, 1.06, 5.24, -5.70, 0.40, 0.25],
+    ];
+    const PILLARS = [3.2, 1.7, 0.2, -1.3, -2.8, -4.3];    // 窓の柱の位置
+    const WIN = [0.95, 2.05];                               // 側面の窓の上下
+    const DOOR = { y0: 4.45, y1: 5.27, z0: -0.55, z1: 2.02 };
+    const FLOOR = 0.10;                                     // 客席の床の高さ
+    const SEAT_ROW0 = 3.42, SEAT_PITCH = 0.82, SEAT_ROWS = 10, REAR_SEAT_Y = -5.30;
+    const nearPillar = (y) => PILLARS.some((p) => Math.abs(y - p) < 0.04);
+    const inDoor = (s, y, z) => s < 0 && y > DOOR.y0 && y < DOOR.y1 && z > DOOR.z0 && z < DOOR.z1;
+
+    // 上から見た輪郭（角丸の長方形、20点・反時計回り）
+    function outline([z, w, yf, yr, rf, rr]) {
+        const out = [];
+        const arc = (cx, cy, r, from) => {
+            for (let i = 0; i <= 4; i++) {
+                const a = from + (Math.PI / 2) * (i / 4);
+                out.push([cx + r * Math.cos(a), cy + r * Math.sin(a), z]);
+            }
+        };
+        arc(w - rf, yf - rf, rf, 0);
+        arc(-w + rf, yf - rf, rf, Math.PI / 2);
+        arc(-w + rr, yr + rr, rr, Math.PI);
+        arc(w - rr, yr + rr, rr, Math.PI * 1.5);
+        return out;
+    }
+
+    // 高さ z での断面の値（col: 1=半幅 2=前端 3=後端 4=前の丸み 5=後ろの丸み）
+    function at(z, col) {
+        for (let k = 0; k + 1 < SECTIONS.length; k++) {
+            const a = SECTIONS[k], b = SECTIONS[k + 1];
+            if (z <= b[0]) return a[col] + (b[col] - a[col]) * clamp((z - a[0]) / (b[0] - a[0]), 0, 1);
+        }
+        return SECTIONS[SECTIONS.length - 1][col];
+    }
+
+    // 前後の面の材質。i: 輪郭の辺の番号（0-8=前, 14=後ろ）
+    function panelMaterial(i, z) {
+        if (z > 2.05) return 'body';
+        if (i <= 8 && z > 0.45) return 'glassFront';
+        if (i <= 8 && z > 0.25) return 'black';
+        if (i === 14 && z > 1.2) return 'glass';
+        if (z < -0.25) return 'skirt';
+        return 'body';
+    }
+
+    // 側面の壁を格子状に張る。matAt(y, z) が null のマスは穴（窓・扉）にする
+    function wallGrid(m, s, inward, zs, ys, xAt, endsAt, matAt) {
+        for (let k = 0; k + 1 < zs.length; k++) {
+            const z0 = zs[k], z1 = zs[k + 1], [r0, f0] = endsAt(z0), [r1, f1] = endsAt(z1);
+            const inner = ys.filter((y) => y > Math.max(r0, r1) && y < Math.min(f0, f1));
+            const cols = [[r0, r1], ...inner.map((y) => [y, y]), [f0, f1]];
+            for (let i = 0; i + 1 < cols.length; i++) {
+                const p = cols[i], q = cols[i + 1];
+                const mat = matAt((p[0] + p[1] + q[0] + q[1]) / 4, (z0 + z1) / 2);
+                if (!mat) continue;
+                const x0 = s * xAt(z0), x1 = s * xAt(z1);
+                const A = [x0, p[0], z0], B = [x0, q[0], z0], C = [x1, q[1], z1], D = [x1, p[1], z1];
+                if ((s > 0) !== inward) m.quad(mat, A, B, C, D);
+                else m.quad(mat, B, A, D, C);
+            }
+        }
+    }
+
+    // 外側の側面（s: -1=左, 1=右）
+    function shellSide(m, s) {
+        const zs = sorted([...SECTIONS.map((r) => r[0]), DOOR.z0, 0.5, DOOR.z1, 0.34, 0.48, ...Array.from({ length: 18 }, (_, i) => -0.10 + i * 0.1)]);
+        const ys = sorted([
+            -5.15, ...PILLARS.flatMap((p) => [p - 0.035, p + 0.035]),
+            4.33, 4.39, DOOR.y0, DOOR.y1,
+            ...Array.from({ length: 108 }, (_, i) => -5.2 + i * 0.1)
+        ]);
+        const ends = (z) => [at(z, 3) + at(z, 5), at(z, 2) - at(z, 4)];
+        wallGrid(m, s, false, zs, ys, (z) => at(z, 1), ends, (y, z) => {
+            if (inDoor(s, y, z)) return null;
+            // 斜め白帯は側面の前後2か所。約70度で下から屋根際まで伸ばし、帯幅は前回の2倍の太さを維持する。
+            // 既存パネルの材質を置き換えるため、帯の二重貼りにはならない。帯の太さは約2倍。
+            const diagonalBands = [
+                { startY: 4.35, startZ: 0.08 },   // 前寄り
+                { startY: -1.10, startZ: 0.08 }   // 後方に追加
+            ];
+            for (const band of diagonalBands) {
+                const diagonalZ = band.startZ + (band.startY - y) * 2.75; // tan(70°) ≒ 2.75
+                if (y <= band.startY && y >= band.startY - 0.90 && Math.abs(z - diagonalZ) <= 0.28) return 'stripe';
+            }
+            if (z > WIN[1]) return 'body';
+            if (s > 0 && y > 4.33 && z > 0.5) return y < 4.39 ? 'trim' : 'glass';   // 運転席の窓
+            if (z > WIN[0]) return y < -5.15 ? 'body' : nearPillar(y) ? 'trim' : 'glass';
+            if (z < -0.25) return 'skirt';
+            // 中央高さの白い横帯は一本だけ。既存の外板材質を置き換える。
+            if (z >= 0.34 && z <= 0.48) return 'stripe';
+            return 'body';
+        });
+    }
+
+    // 車内の側壁（窓の部分は穴）
+    function cabinWall(m, s) {
+        const zs = [-0.3, FLOOR, 0.5, WIN[0], DOOR.z1, WIN[1], 2.16];
+        const ys = sorted([-5.15, ...PILLARS.flatMap((p) => [p - 0.05, p + 0.05]), 4.2, 4.39, DOOR.y0, DOOR.y1]);
+        wallGrid(m, s, true, zs, ys, () => 1.19, () => [-5.78, 5.45], (y, z) => {
+            if (inDoor(s, y, z)) return null;
+            if (z < FLOOR && y < 4.2) return null;
+            if (s > 0 && y > 4.39 && z > 0.5 && z < WIN[1]) return null;
+            const pillar = nearPillar(y);
+            if (z > WIN[0] && z < WIN[1] && y > -5.15 && !pillar) return null;
+            return pillar ? 'pillar' : 'wall';
+        });
+    }
+
+    // 側面・前面・後面に貼る板
+    function side(m, mat, s, y0, y1, z0, z1, off = 0.002) {
+        const x = s * (1.245 + off);
+        if (s > 0) m.quad(mat, [x, y0, z0], [x, y1, z0], [x, y1, z1], [x, y0, z1]);
+        else m.quad(mat, [x, y1, z0], [x, y0, z0], [x, y0, z1], [x, y1, z1]);
+    }
+    function front(m, mat, x0, x1, z0, z1, off = 0.006) {
+        const a = at(z0, 2) + off, b = at(z1, 2) + off;
+        m.quad(mat, [x1, a, z0], [x0, a, z0], [x0, b, z1], [x1, b, z1]);
+    }
+    function rear(m, mat, x0, x1, z0, z1, off = 0.006) {
+        const a = at(z0, 3) - off, b = at(z1, 3) - off;
+        m.quad(mat, [x0, a, z0], [x1, a, z0], [x1, b, z1], [x0, b, z1]);
+    }
+    const mirrorX = (s, a, b) => (s > 0 ? [a, b] : [-b, -a]);
+    const rearLamp = (m, mat, s, z, r, off) => m.disc(mat, [s * 0.95, at(z, 3) - off, z], [0, -1, 0], r);
+
+    function wheelArch(m, s, y) {
+        const x = s * 1.2475, cz = -0.53, r = 0.64;
+        const p = (i) => {
+            const a = -0.26 + (Math.PI + 0.52) * (i / 16);
+            return [x, y + r * Math.cos(a), Math.max(-0.70, cz + r * Math.sin(a))];
+        };
+        for (let i = 0; i < 16; i++) {
+            if (s > 0) m.tri('black', [x, y, cz], p(i), p(i + 1));
+            else m.tri('black', [x, y, cz], p(i + 1), p(i));
+        }
+    }
+
+    function buildBody() {
+        const m = new Mesh();
+        const rings = SECTIONS.map(outline);
+        for (let k = 0; k + 1 < rings.length; k++) {
+            const a = rings[k], b = rings[k + 1], z = (SECTIONS[k][0] + SECTIONS[k + 1][0]) / 2;
+            for (let i = 0; i < 20; i++) {
+                if (i === 9 || i === 19) continue;      // 側面は shellSide() で張る
+                const j = (i + 1) % 20;
+                m.quad(panelMaterial(i, z), a[i], a[j], b[j], b[i]);
+            }
+        }
+        const top = rings[rings.length - 1], bottom = rings[0];
+        for (let i = 1; i < 19; i++) {
+            m.tri('body', top[0], top[i], top[i + 1]);
+            m.tri('black', bottom[0], bottom[i + 1], bottom[i]);
+        }
+
+        for (const s of [-1, 1]) {
+            shellSide(m, s);
+
+            // トランクの扉の線
+            for (const y of [2.55, 1.2, -0.15, -1.5]) side(m, 'black', s, y - 0.008, y + 0.008, -0.66, -0.28, 0.003);
+            side(m, 'black', s, -1.5, 2.55, -0.285, -0.27, 0.0035);
+            // タイヤハウス
+            wheelArch(m, s, FRONT_Y);
+            wheelArch(m, s, REAR_Y);
+            // エンジンの通気口
+            side(m, 'black', s, -5.5, -4.15, -0.1, 0.6, 0.003);
+            for (let k = 0; k < 5; k++) side(m, 'trim', s, -5.45, -4.2, -0.05 + k * 0.13, k * 0.13, 0.005);
+            // 側面のウインカー
+            side(m, 'amberOff', s, 4.22, 4.36, -0.06, 0.02, 0.006);
+            side(m, 'amberOff', s, -0.6, -0.45, -0.52, -0.46, 0.004);
+
+            // ミラー
+            m.beam('black', [s * 1.12, 5.62, 2.24], [s * 1.45, 6.18, 2.05], 0.07);
+            m.beam('black', [s * 1.45, 6.18, 2.05], [s * 1.45, 6.2, 1.85], 0.06);
+            m.box('black', s * 1.45 - 0.09, s * 1.45 + 0.09, 6.12, 6.3, 1.25, 1.88);
+            m.quad('metal', [s * 1.45 - 0.07, 6.119, 1.29], [s * 1.45 + 0.07, 6.119, 1.29], [s * 1.45 + 0.07, 6.119, 1.82], [s * 1.45 - 0.07, 6.119, 1.82]);
+
+            // 前のライト類
+            front(m, 'black', ...mirrorX(s, 0.40, 0.93), -0.06, 0.18);
+            front(m, 'lensOff', ...mirrorX(s, 0.45, 0.74), -0.02, 0.14, 0.009);
+            front(m, 'amberOff', ...mirrorX(s, 0.78, 0.90), -0.02, 0.14, 0.009);
+            m.disc('lensOff', [s * 0.62, at(-0.4, 2) + 0.006, -0.4], [0, 1, 0], 0.065);
+            m.disc('lensOff', [s * 0.84, at(-0.4, 2) + 0.006, -0.4], [0, 1, 0], 0.065);
+
+            // 後ろのランプ（縦に3つ）
+            rearLamp(m, 'redOff', s, 0.40, 0.085, 0.006);
+            rearLamp(m, 'amberOff', s, 0.20, 0.085, 0.006);
+            rearLamp(m, 'whiteOff', s, 0.00, 0.085, 0.006);
+        }
+        // 運転席の窓の下枠
+        side(m, 'trim', 1, 4.3, 5.62, 0.47, 0.5, 0.004);
+
+        // 前面ヘッドライトのすぐ上に白い横線を一本追加（既存の前面パネル上に配置）
+        front(m, 'stripe', -0.98, 0.98, 0.19, 0.25, 0.012);
+
+        // 正面
+        front(m, 'signBg', -0.6, 0.6, 1.84, 2.045, 0.008);  // 白地の方向幕
+        m.add(buildSign(CFG.sign), [0, 0, 0]);                 // 黒文字を一度だけ配置
+        for (const x of [-0.95, 0.05]) m.beam('black', [x, at(0.47, 2) + 0.02, 0.47], [x + 0.8, at(0.55, 2) + 0.02, 0.55], 0.022);   // ワイパー
+        front(m, 'metal', -0.16, 0.16, 0.32, 0.37, 0.009);
+        front(m, 'plate', -0.22, 0.22, -0.54, -0.32, 0.008);
+        // 後面
+        rear(m, 'redOff', -0.25, 0.25, 2.1, 2.16);
+        rear(m, 'plate', -0.22, 0.22, -0.32, -0.10, 0.008);
+        rear(m, 'black', -0.6, 0.6, -0.62, -0.42);
+
+        // 屋根（前寄りのクーラー、ダクト、後ろの張り出し）
+        m.box('roof', -0.92, 0.92, 3.3, 5.0, 2.40, 2.62, true);
+        for (const x of [-0.6, -0.2, 0.2, 0.6]) {
+            m.disc('black', [x, 4.6, 2.621], [0, 0, 1], 0.14);
+            m.ring('trim', [x, 4.6, 2.623], [0, 0, 1], 0.14, 0.18);
+        }
+        m.box('roof', -0.33, 0.33, -0.6, 3.3, 2.40, 2.46, true);
+        m.box('roof', -0.95, 0.95, -5.45, -4.2, 2.40, 2.47, true);
+        for (const x of [-0.6, -0.2, 0.2, 0.6]) m.box('trim', x - 0.035, x + 0.035, -5.35, -4.45, 2.47, 2.485, true);
+        return m;
+    }
+
+    // 客席1脚（x0=左端、y=背もたれの位置、f=床の高さ）
+    function seat(m, x0, y, f) {
+        const x1 = x0 + 0.46;
+        const prism = (mat, inset, pts) => m.prism(mat, x0 + inset, x1 - inset, pts.map(([dy, dz]) => [y + dy, f + dz]));
+        m.box('seatShell', x0 + 0.17, x1 - 0.17, y + 0.12, y + 0.30, f, f + 0.36, true);
+        m.box('seat', x0 + 0.012, x1 - 0.012, y + 0.03, y + 0.48, f + 0.36, f + 0.48);
+        prism('seat', 0.02, [[0.02, 0.44], [0.14, 0.46], [0.0, 1.14], [-0.11, 1.12]]);       // 背もたれ
+        prism('seat', 0.08, [[-0.10, 1.10], [0.01, 1.12], [-0.02, 1.38], [-0.13, 1.36]]);    // 頭の部分
+        prism('cover', 0.075, [[-0.118, 1.25], [0.014, 1.26], [-0.012, 1.39], [-0.14, 1.38]]);  // 白い枕カバー
+        const fy = (dz) => y + 0.144 - (0.14 * (dz - 0.46)) / 0.68;                            // 背もたれの前面
+        m.quad('seatAccent', [x1 - 0.04, fy(0.78), f + 0.78], [x0 + 0.04, fy(0.78), f + 0.78], [x0 + 0.04, fy(0.86), f + 0.86], [x1 - 0.04, fy(0.86), f + 0.86]);
+        const by = (dz) => y + 0.016 - (0.13 * (dz - 0.44)) / 0.68;                            // 背もたれの裏の小テーブル
+        m.quad('seatShell', [x0 + 0.07, by(0.70), f + 0.70], [x1 - 0.07, by(0.70), f + 0.70], [x1 - 0.07, by(0.96), f + 0.96], [x0 + 0.07, by(0.96), f + 0.96]);
+    }
+
+    function buildCabin(m) {
+        // 床・天井・後ろの壁
+        m.box('floor', -1.19, 1.19, -5.78, 4.2, -0.3, FLOOR, true);
+        m.quad('aisle', [-0.22, -4.85, FLOOR + 0.002], [0.22, -4.85, FLOOR + 0.002], [0.22, 4.2, FLOOR + 0.002], [-0.22, 4.2, FLOOR + 0.002]);
+        m.quad('ceiling', [-1.19, -5.78, 2.16], [-1.19, 5.55, 2.16], [1.19, 5.55, 2.16], [1.19, -5.78, 2.16]);
+        for (const x of [-0.42, 0.42]) m.quad('lamp', [x - 0.035, -5.5, 2.157], [x - 0.035, 3.9, 2.157], [x + 0.035, 3.9, 2.157], [x + 0.035, -5.5, 2.157]);
+        const back = (x0, x1, z0, z1) => m.quad('wall', [x1, -5.78, z0], [x0, -5.78, z0], [x0, -5.78, z1], [x1, -5.78, z1]);
+        back(-1.19, 1.19, FLOOR, 1.2);
+        back(-1.19, -1.0, 1.2, 2.0);
+        back(1.0, 1.19, 1.2, 2.0);
+        back(-1.19, 1.19, 2.0, 2.16);
+
+        for (const s of [-1, 1]) {
+            cabinWall(m, s);
+            // 荷物棚
+            m.box('rack', ...mirrorX(s, 0.76, 1.19), -5.7, 3.9, 1.97, 2.01);
+            m.box('rack', ...mirrorX(s, 0.74, 0.77), -5.7, 3.9, 1.97, 2.07);
+            m.beam('rail', [s * 0.745, -5.7, 1.955], [s * 0.745, 3.9, 1.955], 0.025);
+            // 窓の下の出っ張りとカーテン
+            m.box('rail', ...mirrorX(s, 1.15, 1.19), -5.15, 4.2, 0.92, 0.95);
+            for (const y of [-5.05, ...PILLARS]) m.box('curtain', ...mirrorX(s, 1.13, 1.18), y - 0.085, y + 0.085, 1.0, 1.95);
+        }
+
+        // 座席（2+2 が10列、最後部は5人掛け）
+        for (let r = 0; r < SEAT_ROWS; r++) {
+            const y = SEAT_ROW0 - r * SEAT_PITCH;
+            for (const x0 of [-1.16, -0.70, 0.24, 0.70]) seat(m, x0, y, FLOOR);
+            for (const x of [-1.155, -0.70, -0.24, 0.24, 0.70, 1.155]) m.box('armrest', x - 0.022, x + 0.022, y + 0.02, y + 0.38, FLOOR + 0.62, FLOOR + 0.67);
+            for (const x of [-0.93, 0.93]) {    // 読書灯
+                const ly = y + 0.25;
+                m.quad('lamp', [x - 0.04, ly - 0.03, 1.968], [x - 0.04, ly + 0.03, 1.968], [x + 0.04, ly + 0.03, 1.968], [x + 0.04, ly - 0.03, 1.968]);
+            }
+        }
+        for (let i = 0; i < 5; i++) seat(m, -1.15 + i * 0.46, REAR_SEAT_Y, FLOOR);
+    }
+
+    // 車内全体（運転席まわり＋客席）
+    function buildInterior() {
+        const m = new Mesh();
+        buildCabin(m);
+        // ダッシュボードとメーター
+        m.box('dash', 0.1, 1.17, 5.30, 5.84, 0.12, 0.56);
+        m.box('dashTop', 0.08, 1.18, 5.28, 5.86, 0.56, 0.6);
+        m.box('dash', 0.4, 1.04, 5.36, 5.6, 0.6, 0.69);
+        for (const x of [0.6, 0.84]) {
+            m.disc('gauge', [x, 5.358, 0.645], [0, -1, 0], 0.038);
+            m.beam('redOn', [x, 5.354, 0.645], [x - 0.022, 5.354, 0.668], 0.006);
+        }
+        m.box('dash', -1.17, 0.1, 5.5, 5.84, 0.05, 0.36);
+        m.box('dashTop', -1.18, 0.1, 5.48, 5.86, 0.36, 0.4);
+        // 前の柱と天井の縁
+        for (const s of [-1, 1]) m.beam('dashTop', [s * 1.17, 5.9, 0.55], [s * 1.17, 5.66, 2.2], 0.09);
+        m.box('dashTop', -1.2, 1.2, 5.52, 5.72, 2.14, 2.32);
+        // 運転席の窓枠
+        m.box('dashTop', 1.17, 1.23, 4.3, 5.9, 0.46, 0.52);
+        m.box('dashTop', 1.17, 1.23, 4.30, 4.38, 0.52, 2.15);
+        m.box('dashTop', 1.17, 1.23, 4.3, 5.7, 2.07, 2.15);
+        // 乗降口の枠と段
+        m.box('dashTop', -1.23, -1.17, 5.32, 5.40, -0.55, 2.2);
+        m.box('dashTop', -1.23, -1.17, 4.34, 4.42, -0.55, 2.2);
+        m.box('dashTop', -1.23, -1.17, 4.34, 5.7, 2.07, 2.15);
+        m.box('black', -1.2, -0.45, 4.42, 5.3, -0.6, -0.33);
+        m.box('floor', -1.19, -0.45, 4.2, 4.46, -0.27, -0.02, true);
+        m.box('floor', -1.19, -0.45, 4.46, 4.76, -0.27, -0.15, true);
+        // 運転席の床と右の操作盤
+        m.box('floor', -1.18, 1.18, 4.2, 5.84, -0.32, -0.27);
+        m.box('dash', 1.0, 1.17, 4.55, 5.28, 0.1, 0.38);
+        // 運転席のいす
+        m.box('seatShell', 0.62, 0.82, 4.42, 4.66, -0.27, 0.12, true);
+        m.box('armrest', 0.49, 0.95, 4.36, 4.82, 0.12, 0.24);
+        m.prism('armrest', 0.50, 0.94, [[4.38, 0.2], [4.50, 0.22], [4.38, 1.02], [4.27, 1.0]]);
+        m.prism('armrest', 0.58, 0.86, [[4.27, 1.0], [4.38, 1.02], [4.35, 1.2], [4.24, 1.18]]);
+        // 仕切りと手すり
+        m.box('wall', 0.22, 1.19, 4.2, 4.24, -0.27, 0.95, true);
+        m.beam('rail', [0.22, 4.22, 0.97], [1.17, 4.22, 0.97], 0.04);
+        m.tube('rail', [0.24, 4.22, -0.27], [0.24, 4.22, 1.35], 0.022, 8, false);
+        m.tube('rail', [-0.45, 4.23, 0.1], [-0.45, 4.23, 0.98], 0.022, 8, false);
+        m.beam('rail', [-0.45, 4.23, 0.98], [-1.16, 4.23, 0.98], 0.04);
+        // 前のモニター
+        m.box('black', -0.26, 0.26, 4.06, 4.12, 1.86, 2.16);
+        m.quad('screen', [-0.23, 4.058, 1.89], [0.23, 4.058, 1.89], [0.23, 4.058, 2.11], [-0.23, 4.058, 2.11]);
+        return m;
+    }
+
+    // s: 外側の向き（-1=左, 1=右）
+    function buildWheel(s, dual) {
+        const m = new Mesh();
+        const hw = dual ? 0.27 : 0.15, rim = 0.31;
+        const face = s * (hw - (dual ? 0.1 : 0.03));
+        m.tube('rubber', [-hw, 0, 0], [hw, 0, 0], TIRE_R, 32, false);
+        m.ring('rubber', [s * hw, 0, 0], [s, 0, 0], rim, TIRE_R, 32);
+        m.disc('rubber', [-s * hw, 0, 0], [-s, 0, 0], TIRE_R, 32);
+        m.tube('metal', [face, 0, 0], [s * hw, 0, 0], rim, 32, false, true);
+        m.disc('metal', [face, 0, 0], [s, 0, 0], rim, 32);
+        m.tube('trim', [face, 0, 0], [s * (hw + 0.012), 0, 0], 0.1, 16);
+        for (let i = 0; i < 6; i++) {
+            const a = (i / 6) * Math.PI * 2;
+            m.disc('black', [face + s * 0.003, 0.22 * Math.cos(a), 0.22 * Math.sin(a)], [s, 0, 0], 0.048, 10);
+        }
+        for (let i = 0; i < 8; i++) {
+            const a = ((i + 0.5) / 8) * Math.PI * 2, y = 0.145 * Math.cos(a), z = 0.145 * Math.sin(a);
+            m.tube('trim', [face, y, z], [face + s * 0.03, y, z], 0.015, 6);
+        }
+        return m;
+    }
+
+    // 前扉（窓は透明）。車体と同じ赤＋中央の白帯一本で構成。
+    function buildDoor() {
+        const m = new Mesh();
+        const x0 = -1.268, x1 = -1.250;
+        m.box('body', x0, x1, 4.44, 5.28, -0.55, 0.34);
+        m.box('stripe', x0, x1, 4.44, 5.28, 0.34, 0.48);
+        m.box('body', x0, x1, 4.44, 5.28, 0.48, 0.52);
+        for (const [a, b] of [[4.44, 4.50], [4.84, 4.88], [5.22, 5.28]]) m.box('trim', x0, x1, a, b, 0.52, 2.02);
+        m.box('trim', x0, x1, 4.50, 5.22, 0.52, 0.59);
+        m.box('trim', x0, x1, 4.50, 5.22, 1.95, 2.02);
+        for (const [y0, y1] of [[4.50, 4.84], [4.88, 5.22]]) {
+            const x = x0 + 0.008;
+            m.quad('glass', [x, y1, 0.59], [x, y0, 0.59], [x, y0, 1.95], [x, y1, 1.95]);
+        }
+        m.box('metal', x0 - 0.025, x0, 4.5, 4.64, 0.28, 0.32);
+        return m;
+    }
+
+    function buildHandle() {
+        const m = new Mesh();
+        m.torus('black', 0.24, 0.022);
+        for (const d of [-15, 195, 270]) m.beam('black', [0, 0, -0.02], [0.23 * Math.cos(d * RAD), 0.23 * Math.sin(d * RAD), 0], 0.035);
+        m.tube('dash', [0, 0, -0.06], [0, 0, 0.005], 0.075, 20);
+        m.tube('black', [0, 0, -0.3], [0, 0, -0.05], 0.035, 10);
+        return m;
+    }
+
+    // 行先表示：文字を一度キャンバスに描き、点の集まりにする
+    function buildSign(text) {
+        const m = new Mesh();
+        if (!text) return m;
+        const W = 96, H = 16, px = 0.0112;
+        const canvas = document.createElement('canvas');
+        canvas.width = W;
+        canvas.height = H;
+        const g = canvas.getContext('2d');
+        g.font = 'bold 15px sans-serif';
+        g.textAlign = 'center';
+        g.textBaseline = 'middle';
+        g.fillStyle = '#17181a';
+        g.fillText(text, W / 2, H / 2 + 1, W - 2);
+        const data = g.getImageData(0, 0, W, H).data;
+        for (let j = 0; j < H; j++) {
+            for (let i = 0; i < W; i++) {
+                if (data[(j * W + i) * 4 + 3] < 110) continue;
+                const x = (W / 2 - i) * px, z = 2.032 - j * px;   // 正面から見て左が +X
+                front(m, 'sign', x - px * 0.9, x, z - px * 0.9, z, 0.012);
+            }
+        }
+        return m;
+    }
+
+    function buildTurn(s) {
+        const m = new Mesh();
+        front(m, 'amberOn', ...mirrorX(s, 0.78, 0.90), -0.02, 0.14, 0.014);
+        side(m, 'amberOn', s, 4.22, 4.36, -0.06, 0.02, 0.01);
+        side(m, 'amberOn', s, -0.6, -0.45, -0.52, -0.46, 0.008);
+        rearLamp(m, 'amberOn', s, 0.20, 0.088, 0.01);
+        return m;
+    }
+    function buildBrake() {
+        const m = new Mesh();
+        for (const s of [-1, 1]) rearLamp(m, 'redOn', s, 0.40, 0.088, 0.01);
+        rear(m, 'redOn', -0.25, 0.25, 2.1, 2.16, 0.01);
+        return m;
+    }
+    function buildReverse() {
+        const m = new Mesh();
+        for (const s of [-1, 1]) rearLamp(m, 'whiteOn', s, 0.00, 0.088, 0.01);
+        return m;
+    }
+    function buildHead() {
+        const m = new Mesh();
+        for (const s of [-1, 1]) front(m, 'headOn', ...mirrorX(s, 0.45, 0.74), -0.02, 0.14, 0.014);
+        return m;
+    }
+
+    // マルチプレイで他の人に見せる用
+    function buildOutside() {
+        const m = buildBody();
+        m.add(buildInterior(), [0, 0, 0]);
+        m.add(buildDoor(), [0, 0, 0]);
+        for (const w of WHEELS) m.add(buildWheel(w.x < 0 ? -1 : 1, w.dual), [w.vx, w.y, AXLE_Z + 0.11]);
+        return m;
+    }
+
+    /* =================================================================
+     *  GLB（3Dモデルファイル）の書き出し
+     * ================================================================= */
+    function linearRGB(hex) {
+        return [1, 3, 5].map((i) => {
+            const c = parseInt(hex.substr(i, 2), 16) / 255;
+            return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+        });
+    }
+
+    // glow > 0 にすると、その割合で自分の色に光る（夜の車内用）
+    function toGLB(mesh, glow = 0) {
+        const json = {
+            asset: { version: '2.0', generator: 'geofs-selega' },
+            scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }], meshes: [{ primitives: [] }],
+            materials: [], accessors: [], bufferViews: [], buffers: [],
+        };
+        const bins = [];
+        let size = 0, unlit = false;
+        for (const [name, g] of Object.entries(mesh.groups)) {
+            const def = MATS[name];
+            const rgb = linearRGB(def.c);
+            const alpha = def.a === undefined ? 1 : def.a;
+            const mat = {
+                name,
+                pbrMetallicRoughness: { baseColorFactor: [...rgb, alpha], metallicFactor: def.m || 0, roughnessFactor: def.r === undefined ? 0.7 : def.r },
+            };
+            if (alpha < 1) mat.alphaMode = 'BLEND';
+            if (def.unlit) { mat.extensions = { KHR_materials_unlit: {} }; unlit = true; }
+            else if (glow) mat.emissiveFactor = rgb.map((v) => v * glow);
+            const count = g.p.length;
+            const attributes = {};
+            for (const [key, list] of [['POSITION', g.p], ['NORMAL', g.n]]) {
+                const arr = new Float32Array(count * 3);
+                // GeoFSの座標(右,前,上) → glTF(+X=前, +Y=上, +Z=右)
+                list.forEach((v, i) => { arr[i * 3] = v[1]; arr[i * 3 + 1] = v[2]; arr[i * 3 + 2] = v[0]; });
+                const acc = { bufferView: json.bufferViews.length, componentType: 5126, count, type: 'VEC3' };
+                if (key === 'POSITION') {
+                    acc.min = [Infinity, Infinity, Infinity];
+                    acc.max = [-Infinity, -Infinity, -Infinity];
+                    for (let i = 0; i < arr.length; i++) {
+                        acc.min[i % 3] = Math.min(acc.min[i % 3], arr[i]);
+                        acc.max[i % 3] = Math.max(acc.max[i % 3], arr[i]);
+                    }
+                }
+                json.bufferViews.push({ buffer: 0, byteOffset: size, byteLength: arr.byteLength, target: 34962 });
+                bins.push(arr);
+                size += arr.byteLength;
+                attributes[key] = json.accessors.push(acc) - 1;
+            }
+            json.meshes[0].primitives.push({ attributes, material: json.materials.push(mat) - 1 });
+        }
+        json.buffers.push({ byteLength: size });
+        if (unlit) json.extensionsUsed = ['KHR_materials_unlit'];
+
+        let text = JSON.stringify(json);
+        while (text.length % 4) text += ' ';
+        const head = new TextEncoder().encode(text);
+        const out = new Uint8Array(28 + head.length + size);
+        const dv = new DataView(out.buffer);
+        [0x46546c67, 2, out.length, head.length, 0x4e4f534a].forEach((v, i) => dv.setUint32(i * 4, v, true));
+        out.set(head, 20);
+        let p = 20 + head.length;
+        dv.setUint32(p, size, true);
+        dv.setUint32(p + 4, 0x004e4942, true);
+        p += 8;
+        for (const arr of bins) { out.set(new Uint8Array(arr.buffer), p); p += arr.byteLength; }
+        return out;
+    }
+    const glbUrl = (mesh, glow) => URL.createObjectURL(new Blob([toGLB(mesh, glow)], { type: 'model/gltf-binary' }));
+
+    /* =================================================================
+     *  車両の定義（GeoFSの aircraft.json にあたる部分）
+     * ================================================================= */
+    const isVersion4 = () => parseFloat(window.geofs && geofs.version) >= 4;
+
+    function makeDefinition() {
+        const bodyPoints = [
+            [-1.2, 5.95, -0.62], [1.2, 5.95, -0.62], [-1.2, -5.95, -0.55], [1.2, -5.95, -0.55],
+            [-1.1, 1.0, -0.66], [1.1, 1.0, -0.66], [-1.1, -0.8, -0.66], [1.1, -0.8, -0.66],
+            [-1.15, 5.4, 2.38], [1.15, 5.4, 2.38], [-1.15, -5.75, 2.38], [1.15, -5.75, 2.38],
+        ];
+        const wheels = WHEELS.map((w) => ({
+            name: w.key, type: 'wheel', position: [w.x, w.y, AXLE_Z], radius: TIRE_R,
+            collisionPoints: [[0, 0, -TIRE_R]],
+            suspension: { motion: 'translate', axis: 'Z', ratio: 1, stiffness: w.k, damping: w.d },
+            animations: w.steer ? [{ type: 'rotate', axis: 'Z', value: w.steer, ratio: 1 }] : [],
+        }));
+        const night = () => [{ type: 'show', value: 'night' }];
+        // 4.0 には路面を照らす前照灯の部品がある（3.9 には無いので付けない）
+        const lights = !isVersion4() ? [] : [-1, 1].map((s) => (
+            { name: 'headLight' + s, light: 'landing', animations: night(), position: [s * 0.65, 6.1, 0.05], rotation: [5, 0, 0], size: 1.5, cone: 25, intensity: 0.15 }
+        ));
+        const inside = { value: 'insideView', valueRamp: [24000, 1200] };
+        return [{
+            mass: 14000,
+            dragFactor: 3.5,
+            tensorFactor: [0.08, 0.5, 0.08],
+            inertiaTensor: [0.08, 0.5, 0.08],
+            zeroRPMAltitude: 24000,
+            minRPM: 600,
+            maxRPM: 2200,
+            driveRatio: 0.25,
+            engineInertia: 3,
+            startupTime: 3,
+            shutdownTime: 2,
+            flapsSteps: 1,
+            flapsTravelTime: 0.3,
+            brakeDamping: 1.8,
+            motionSensitivity: 1,
+            startAltitude: 1.1,
+            startTilt: 0,
+            minimumSpeed: 0,
+            Vspeeds: { VS0: -1, VS: -1, VFE: -1, VNO: 70, VNE: 80 },
+            autopilot: false,
+            cockpitShadowMapMaxDistance: 50,
+            shadowBox: [1.4, 6.2],
+            instruments: { brakes: '' },
+            contactProperties: {
+                wheel: { frictionCoef: 3, dynamicFriction: 0.1, rollingFriction: 0.00002, lockSpeed: 0.05, damping: 1 },
+                frame: { frictionCoef: 1.5, dynamicFriction: 0.1, damping: 1 },
+            },
+            parts: [
+                { name: 'root', type: 'root', position: [0, 0, 0] },
+                { name: 'body', type: 'frame', position: [0, 0, 0], forceDirection: 'X', points: { forceSourcePoint: [0, 0, 0] }, collisionPoints: bodyPoints },
+                {
+                    name: 'engine', type: 'engine', position: [0, 0, 0], thrust: CFG.driveForceN, forceDirection: 'Y',
+                    points: { forceSourcePoint: [0, 0, 0] },
+                    animations: [
+                        { type: 'throttle', function: '{return window.__geofsSelega ? window.__geofsSelega.drive() : 0}' },
+                        { type: 'pitch', value: 'selegaDrive' },
+                    ],
+                },
+                ...wheels,
+                ...lights,
+            ],
+            sounds: [
+                { id: 'idle', file: 'sounds/2cv/rpm0.ogg', effects: { stop: { value: 'rpm', lt: 100 }, volume: { value: 'rpm', ramp: [0, 400, 9000, 10000] }, pitch: { value: 'rpm', ramp: [0, 20000, 20000, 20000], ratio: 6, offset: 0.18 }, filter: { ...inside } } },
+                { id: 'rpm2', file: 'sounds/2cv/rpm1.ogg', effects: { stop: { value: 'rpm', lt: 100 }, volume: { value: 'groundSpeedKnt', ramp: [0, 20, 500, 500] }, pitch: { value: 'groundSpeedKnt', ratio: 0.009, offset: 0.32 }, filter: { ...inside } } },
+                { id: 'startup', file: 'sounds/2cv/startup.ogg' },
+                { id: 'shutdown', file: 'sounds/2cv/shutdown.ogg' },
+            ],
+            cameras: {
+                follow: { distance: 22, lookAtHeight: 0 },
+                cockpit: { position: [0.72, 4.66, 1.22], orientation: [0, -12, 0], offsetBounds: [-0.2, 0.2, -0.25, 0.25, -0.15, 0.15], nearClipping: true, FOV: 1.4 },
+                '客席 最前列': { position: [-0.55, 3.60, 1.45], orientation: [4, -9, 0], nearClipping: true, insideView: true, rotatable: true, FOV: 1.4 },
+                '客席 窓側': { position: [0.68, -0.60, 1.38], orientation: [38, -10, 0], nearClipping: true, insideView: true, rotatable: true, FOV: 1.4 },
+                '客席 最後列': { position: [0, -5.10, 1.66], orientation: [0, -13, 0], nearClipping: true, insideView: true, rotatable: true, FOV: 1.4 },
+                '左側面': { position: [-16, 0, 0.8], orientation: [90, -3, 0] },
+                '正面': { position: [0, 18, 1.2], orientation: [180, -4, 0] },
+                '後方': { position: [0, -17, 2.6], orientation: [0, -8, 0] },
+            },
+        }];
+    }
+
+    /* =================================================================
+     *  運転の制御
+     * ================================================================= */
+    const st = {
+        active: false, loading: false, gear: 1, steer: 0, spin: 0, speed: 0,
+        door: 0, doorOpen: false, blink: 0, blinkArmed: false, blinkPhase: false,
+        up: false, down: false, last: 0, out: 0, frameTime: 0,
+        previousId: 1, hold: null,
+    };
+
+    const forwardSpeed = (inst) => {
+        const f = inst.object3d.getWorldFrame()[1], v = inst.rigidBody.v_linearVelocity;
+        return v[0] * f[0] + v[1] * f[1] + v[2] * f[2];
+    };
+
+    // GeoFSの物理計算から毎フレーム呼ばれる。戻り値はアクセル量(0〜1)
+    function drive() {
+        const inst = geofs.aircraft.instance;
+        const now = performance.now();
+        const dt = Math.min((now - st.last) / 1000, 0.1);
+        if (!st.active || !(dt > 0.002) || geofs.pause) return st.out;
+        st.last = now;
+        const values = geofs.animation.values;
+        const u = forwardSpeed(inst), U = Math.abs(u);
+
+        // ↑↓キーのペダル
+        if (st.up) controls.throttle = Math.min(1, (controls.throttle || 0) + dt * 1.2);
+        if (st.down) { controls.throttle = 0; controls.brakes = 1; }
+        let pedal = clamp(controls.throttle || 0, 0, 1);
+        if (st.doorOpen || st.door > 0) pedal = 0;     // 扉が開いている間は走れない
+
+        // 駆動力の向きと大きさ
+        const vmax = (st.gear < 0 ? CFG.reverseSpeedKmh : CFG.topSpeedKmh || 1000) / 3.6;
+        const power = Math.min(1, (CFG.enginePowerKw * 1000) / (CFG.driveForceN * Math.max(U, 1)));
+        values.selegaDrive = st.gear * power * clamp((vmax - u * st.gear) / 0.8, 0, 1);
+
+        // ハンドル（速いほど切れ角を小さく）
+        let input = controls.yaw || 0;
+        if (Math.abs(controls.steering || 0) > Math.abs(input)) input = controls.steering;
+        if (Math.abs(input) < 0.03) input = 0;
+        st.steer += clamp(input - st.steer, -2 * dt, 2 * dt);
+        let k = st.steer * Math.min(1 / MIN_TURN_R, MAX_LAT_ACC / Math.max(U * U, 1));
+        // GeoFSの計算の偏りで直進中に少しずつ曲がるので、ハンドル中立の間は向きを保つ
+        if (st.steer === 0 && U > 2 && values.groundContact) {
+            if (st.hold === null) st.hold = inst.htr[0];
+            const off = ((inst.htr[0] - st.hold + 540) % 360) - 180;
+            k = clamp((-off * RAD) / u, -0.004, 0.004);
+        } else {
+            st.hold = null;
+        }
+        values.selegaSteerL = Math.atan((WHEELBASE * k) / (1 + (k * TRACK) / 2)) * DEG;
+        values.selegaSteerR = Math.atan((WHEELBASE * k) / (1 - (k * TRACK) / 2)) * DEG;
+
+        // 曲がり終わったらウインカーを戻す
+        if (st.blink === 1 || st.blink === -1) {
+            if (st.steer * st.blink > 0.35) st.blinkArmed = true;
+            else if (st.blinkArmed && Math.abs(st.steer) < 0.05) { st.blink = 0; st.blinkArmed = false; }
+        }
+
+        // タイヤの抵抗。止まっていてアクセルを離しているときは固定
+        const wheel = inst.definition.contactProperties.wheel;
+        const step = dt / clamp(Math.floor(dt * 100), 1, 10);
+        const idle = pedal < 0.02;
+        if (idle && U < 0.3) {
+            wheel.lockSpeed = 0.05;
+            wheel.rollingFriction = 0.5;
+        } else {
+            wheel.lockSpeed = 1e-5;
+            wheel.rollingFriction = Math.min(0.02, ((idle ? 0.35 : 0.1) * step) / (4 * (U + 0.5)));
+        }
+        return (st.out = pedal);
+    }
+
+    /* =================================================================
+     *  表示の更新
+     * ================================================================= */
+    let models = {};
+    let modelJob = null;
+    let currentLivery = 'red';
+
+    function loadModels() {
+        if (Object.values(models).some((m) => m.isDestroyed())) modelJob = null;
+        if (!modelJob) modelJob = createModels().catch((e) => { modelJob = null; throw e; });
+        return modelJob;
+    }
+
+    async function createModels() {
+        const C = window.Cesium;
+        const interior = buildInterior();
+        const meshes = {
+            body: buildBody(), door: buildDoor(), handle: buildHandle(),
+            interior, interiorNight: interior,
+            turnL: buildTurn(-1), turnR: buildTurn(1), brake: buildBrake(), reverse: buildReverse(), head: buildHead(),
+        };
+        for (const w of WHEELS) meshes[w.key] = buildWheel(w.x < 0 ? -1 : 1, w.dual);
+        for (const [key, mesh] of Object.entries(meshes)) {
+            if (!Object.keys(mesh.groups).length) continue;
+            const options = {
+                url: glbUrl(mesh, key === 'interiorNight' ? 0.3 : 0),
+                upAxis: C.Axis.Y,
+                forwardAxis: C.Axis.Z,
+                show: false,
+                incrementallyLoadTextures: false,
+                // 車内は屋根の影で真っ暗にならないように影を受けない
+                shadows: key.startsWith('interior') ? C.ShadowMode.DISABLED : C.ShadowMode.ENABLED,
+                environmentMapOptions: { enabled: !!geofs.PBRshadersOn, maximumPositionEpsilon: 2e4, maximumSecondsDifference: 600 },
+            };
+            // Cesium の版によって読み込み方が違う（GeoFS 3.9 と 4.0 の両対応）
+            const model = C.Model.fromGltfAsync ? await C.Model.fromGltfAsync(options) : C.Model.fromGltf(options);
+            geofs.api.viewer.scene.primitives.add(model);
+            models[key] = model;
+        }
+    }
+
+    /* 夜にライトがにじんで見える光の点 */
+    const GLOWS = [
+        { pos: [-0.6, 6.12, 0.06], size: 0.9, color: [1, 0.95, 0.8] },
+        { pos: [0.6, 6.12, 0.06], size: 0.9, color: [1, 0.95, 0.8] },
+        { pos: [-0.95, -6.12, 0.40], size: 0.5, color: [1, 0.12, 0.08], tail: true },
+        { pos: [0.95, -6.12, 0.40], size: 0.5, color: [1, 0.12, 0.08], tail: true },
+    ];
+    let glows = null;
+
+    function makeGlows() {
+        const C = window.Cesium;
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 64;
+        const g = canvas.getContext('2d');
+        const gradient = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+        gradient.addColorStop(0, 'rgba(255,255,255,1)');
+        gradient.addColorStop(0.25, 'rgba(255,255,255,0.55)');
+        gradient.addColorStop(1, 'rgba(255,255,255,0)');
+        g.fillStyle = gradient;
+        g.fillRect(0, 0, 64, 64);
+        const list = geofs.api.viewer.scene.primitives.add(new C.BillboardCollection());
+        const items = GLOWS.map((spec) => list.add({
+            position: C.Cartesian3.ZERO, image: canvas, width: spec.size, height: spec.size,
+            sizeInMeters: true, color: new C.Color(spec.color[0], spec.color[1], spec.color[2], 1),
+        }));
+        list.show = false;
+        return { list, items };
+    }
+
+    function frame() {
+        if (!st.active) return;
+        const inst = geofs.aircraft && geofs.aircraft.instance;
+        if (!inst || !inst.aircraftRecord || !inst.aircraftRecord.selega) { setActive(false); return; }
+        if (!inst.object3d) return;
+        const C = window.Cesium;
+        const now = performance.now();
+        const dt = Math.min((now - st.frameTime) / 1000, 0.1);
+        st.frameTime = now;
+        const values = geofs.animation.values;
+
+        if (!geofs.pause) {
+            st.speed = forwardSpeed(inst);
+            st.spin = (st.spin + (st.speed * dt) / TIRE_R) % (Math.PI * 2);
+        }
+        st.door = clamp(st.door + (st.doorOpen ? dt : -dt) / 1.5, 0, 1);
+
+        // 車体の位置と向き
+        const lla = inst.llaLocation;
+        const a = inst.object3d.getWorldFrame();
+        const R = new C.Matrix3(a[0][0], a[1][0], a[2][0], a[0][1], a[1][1], a[2][1], a[0][2], a[1][2], a[2][2]);
+        const enu = C.Transforms.eastNorthUpToFixedFrame(C.Cartesian3.fromDegrees(lla[1], lla[0], lla[2]));
+        const root = C.Matrix4.multiplyTransformation(enu, C.Matrix4.fromRotationTranslation(R), new C.Matrix4());
+        const place = (key, pos, rot) => {
+            if (!models[key]) return;
+            const local = C.Matrix4.fromRotationTranslation(rot || C.Matrix3.IDENTITY, new C.Cartesian3(pos[0], pos[1], pos[2]));
+            models[key].modelMatrix = C.Matrix4.multiplyTransformation(root, local, new C.Matrix4());
+        };
+        const turn = (rz, rx) => C.Matrix3.multiply(rz, rx, new C.Matrix3());
+
+        for (const key of ['body', 'interior', 'interiorNight', 'turnL', 'turnR', 'brake', 'reverse', 'head']) place(key, [0, 0, 0]);
+        for (const w of WHEELS) {
+            const squash = values[w.key + 'Suspension'] || 0;
+            const yaw = w.steer ? (values[w.steer] || 0) * RAD : 0;
+            place(w.key, [w.vx, w.y, AXLE_Z + squash], turn(C.Matrix3.fromRotationZ(-yaw), C.Matrix3.fromRotationX(-st.spin)));
+        }
+        const handleAngle = (((values.selegaSteerL || 0) + (values.selegaSteerR || 0)) / 2) * 18 * RAD;
+        place('handle', HANDLE_POS, turn(C.Matrix3.fromRotationX(35 * RAD), C.Matrix3.fromRotationZ(-handleAngle)));
+        const out = Math.min(1, st.door / 0.3) * 0.15;
+        const slide = clamp((st.door - 0.3) / 0.7, 0, 1) * 0.9;
+        place('door', [-out, -slide, 0]);
+
+        // 表示・非表示
+        const mode = geofs.camera && geofs.camera.currentModeName;
+        const blinkOn = now % 750 < 375;
+        if (blinkOn !== st.blinkPhase) {
+            st.blinkPhase = blinkOn;
+            if (st.blink && !geofs.pause) beep(blinkOn ? 1700 : 1250, 0.04, 0.05);
+        }
+        const braking = st.down || (controls.brakes > 0.05 && !inst.brakesOn);
+        const night = !!values.night;
+        const visible = {
+            interior: !night,
+            interiorNight: night,
+            turnL: blinkOn && (st.blink === -1 || st.blink === 2),
+            turnR: blinkOn && (st.blink === 1 || st.blink === 2),
+            brake: braking,
+            reverse: st.gear < 0,
+            head: night,
+        };
+        for (const [key, model] of Object.entries(models)) {
+            model.show = mode !== 'cockpitless' && (key in visible ? visible[key] : true);
+        }
+
+        const view = geofs.camera && geofs.camera.currentDefinition;
+        const inside = mode === 'cockpit' || !!(view && view.insideView);
+        if (!glows || glows.list.isDestroyed()) glows = makeGlows();
+        glows.list.show = night && !inside && mode !== 'cockpitless';
+        if (glows.list.show) {
+            GLOWS.forEach((spec, i) => {
+                const item = glows.items[i];
+                item.position = C.Matrix4.multiplyByPoint(root, new C.Cartesian3(spec.pos[0], spec.pos[1], spec.pos[2]), new C.Cartesian3());
+                const size = spec.tail ? (braking ? 0.85 : spec.size) : (isVersion4() ? 0.6 : spec.size);
+                item.width = item.height = size;
+            });
+        }
+        updateHud(inst);
+    }
+
+    /* =================================================================
+     *  画面の速度表示
+     * ================================================================= */
+    let hud = null;
+    function makeHud() {
+        const style = document.createElement('style');
+        style.textContent = `
+            #selega-hud{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);z-index:1000;color:#fff;
+                font:600 14px/1.4 system-ui,sans-serif;text-align:center;user-select:none}
+            #selega-hud .row{display:inline-flex;align-items:center;gap:12px;background:rgba(0,0,0,.6);padding:6px 14px;border-radius:8px}
+            #selega-hud .arrow,#selega-hud .lamp{opacity:.25}
+            #selega-hud .arrow.on{opacity:1;color:#3ddc5a}
+            #selega-hud .park.on{opacity:1;color:#ff5a4f}
+            #selega-hud .door.on{opacity:1;color:#ffab1a}
+            #selega-hud .gear{font-size:20px;min-width:16px}
+            #selega-hud .speed{min-width:92px}
+            #selega-hud .speed b{font-size:26px;margin-right:4px;font-variant-numeric:tabular-nums}
+            #selega-hud button{background:none;border:1px solid rgba(255,255,255,.5);color:#fff;border-radius:50%;width:22px;height:22px;cursor:pointer;padding:0}
+            #selega-hud .keys{margin-bottom:6px;background:rgba(0,0,0,.75);padding:8px 14px;border-radius:8px;text-align:left;font-weight:400;white-space:pre-line}
+            #selega-hud .keys[hidden]{display:none}`;
+        document.head.appendChild(style);
+        hud = document.createElement('div');
+        hud.id = 'selega-hud';
+        hud.innerHTML = `
+            <div class="keys">↑ アクセル（押している間）　+ / − アクセル固定
+↓ または Space ブレーキ　　; パーキングブレーキ
+← → またはマウス ハンドル　　C 視点（運転席・客席など）
+D 前進⇔後退（停車中）　　4 扉の開閉（停車中）
+1 左ウインカー　2 ハザード　3 右ウインカー　5 ホーン</div>
+            <div class="row">
+                <span class="arrow left">◀</span><span class="gear">D</span>
+                <span class="speed"><b>0</b>km/h</span>
+                <span class="lamp park">P</span><span class="lamp door">扉</span>
+                <span class="arrow right">▶</span><button type="button" title="操作方法">?</button>
+            </div>`;
+        document.body.appendChild(hud);
+        const keys = hud.querySelector('.keys');
+        hud.querySelector('button').addEventListener('click', (e) => { keys.hidden = !keys.hidden; e.currentTarget.blur(); });
+        setTimeout(() => { keys.hidden = true; }, 12000);
+    }
+
+    function updateHud(inst) {
+        if (!hud) return;
+        const set = (sel, text) => { const el = hud.querySelector(sel); if (el.textContent !== text) el.textContent = text; };
+        set('.gear', st.gear > 0 ? 'D' : 'R');
+        set('.speed b', String(Math.round(Math.abs(st.speed) * 3.6)));
+        hud.querySelector('.left').classList.toggle('on', st.blinkPhase && (st.blink === -1 || st.blink === 2));
+        hud.querySelector('.right').classList.toggle('on', st.blinkPhase && (st.blink === 1 || st.blink === 2));
+        hud.querySelector('.park').classList.toggle('on', !!inst.brakesOn);
+        hud.querySelector('.door').classList.toggle('on', st.door > 0);
+    }
+
+    /* =================================================================
+     *  音（ホーン・ウインカー・扉）。GeoFSを消音(S)にすると鳴りません
+     * ================================================================= */
+    let actx = null, hornNodes = null;
+    const muted = () => window.audio && window.audio.on === false;
+    function soundContext() {
+        if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+        if (actx.state === 'suspended') actx.resume();
+        return actx;
+    }
+    function beep(freq, length, volume) {
+        if (muted() || !actx) return;
+        const o = actx.createOscillator(), g = actx.createGain();
+        o.type = 'square';
+        o.frequency.value = freq;
+        g.gain.setValueAtTime(volume, actx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + length);
+        o.connect(g).connect(actx.destination);
+        o.start();
+        o.stop(actx.currentTime + length);
+    }
+    function horn(on) {
+        if (!on) {
+            if (hornNodes) hornNodes.forEach((o) => o.stop());
+            hornNodes = null;
+            return;
+        }
+        if (hornNodes || muted()) return;
+        const c = soundContext(), g = c.createGain();
+        g.gain.value = 0.1;
+        g.connect(c.destination);
+        hornNodes = [370, 466].map((f) => {
+            const o = c.createOscillator();
+            o.type = 'sawtooth';
+            o.frequency.value = f;
+            o.connect(g);
+            o.start();
+            return o;
+        });
+    }
+    function airSound() {
+        if (muted()) return;
+        const c = soundContext(), len = Math.floor(c.sampleRate * 0.7);
+        const buf = c.createBuffer(1, len, c.sampleRate), data = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2);
+        const src = c.createBufferSource(), filter = c.createBiquadFilter(), g = c.createGain();
+        src.buffer = buf;
+        filter.type = 'highpass';
+        filter.frequency.value = 2500;
+        g.gain.value = 0.12;
+        src.connect(filter).connect(g).connect(c.destination);
+        src.start();
+    }
+
+    /* =================================================================
+     *  キー操作（バスに乗っている間だけ）
+     * ================================================================= */
+    const KEYS = { ArrowUp: 'up', ArrowDown: 'down', KeyD: 'gear', Digit1: 'left', Digit2: 'hazard', Digit3: 'right', Digit4: 'door', Digit5: 'horn' };
+
+    function notify(message) {
+        try { ui.notification.show(message); } catch (e) { console.log('[Selega]', message); }
+    }
+
+    function onKey(e, isDown) {
+        const action = KEYS[e.code];
+        if (!action || !st.active || e.ctrlKey || e.altKey || e.metaKey) return;
+        const t = e.target;
+        if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+
+        if (action === 'up') {
+            st.up = isDown;
+            if (!isDown) controls.throttle = 0;
+        } else if (action === 'down') {
+            st.down = isDown;
+            controls.throttle = 0;
+            controls.brakes = isDown || geofs.aircraft.instance.brakesOn ? 1 : 0;
+        } else if (action === 'horn') {
+            horn(isDown);
+        } else if (isDown && !e.repeat) {
+            soundContext();
+            const moving = Math.abs(st.speed) > 0.5;
+            if (action === 'gear') {
+                if (moving) notify('停車してから切り替えてください');
+                else st.gear *= -1;
+            } else if (action === 'door') {
+                if (moving && !st.doorOpen) notify('停車してから扉を開けてください');
+                else { st.doorOpen = !st.doorOpen; airSound(); }
+            } else {
+                const v = { left: -1, right: 1, hazard: 2 }[action];
+                st.blink = st.blink === v ? 0 : v;
+                st.blinkArmed = false;
+            }
+        }
+    }
+
+    /* =================================================================
+     *  読み込みと切り替え
+     * ================================================================= */
+    function setActive(on) {
+        st.active = on;
+        st.up = st.down = false;
+        horn(false);
+        if (on) {
+            Object.assign(st, { gear: 1, steer: 0, speed: 0, door: 0, doorOpen: false, blink: 0, blinkArmed: false, last: 0, out: 0, hold: null, frameTime: performance.now() });
+            if (!hud) makeHud();
+        } else {
+            for (const m of Object.values(models)) if (!m.isDestroyed()) m.show = false;
+            if (glows && !glows.list.isDestroyed()) glows.list.show = false;
+        }
+        if (hud) hud.style.display = on ? '' : 'none';
+    }
+
+    async function spawn(coords, livery = 'red') {
+        if (st.loading) return;
+        st.loading = true;
+        try {
+            // 既存モデルを取り除いてから、選択した塗装の材質で作り直す
+            setActive(false);
+            for (const model of Object.values(models)) {
+                if (model && !model.isDestroyed()) geofs.api.viewer.scene.primitives.remove(model);
+            }
+            models = {};
+            modelJob = null;
+            notify(CFG.name + ' を読み込み中…');
+            await loadModels();
+            const inst = geofs.aircraft.instance;
+            const c = coords || inst.getCurrentCoordinates();
+            const onGround = [c[0], c[1], 0, c[3] || 0];    // 飛行中でも地上に置く
+            const record = {
+                id: 'custom_' + Date.now(), name: CFG.name, fullPath: '', isPremium: false, isCommunity: false,
+                // GeoFSは文字コードを復元せずに読むので、日本語は \uXXXX にしてから渡す
+                definition: btoa(JSON.stringify(makeDefinition()).replace(/[\u0080-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))),
+                multiplayerFiles: [],
+            };
+            const parsed = inst.parseRecord(JSON.stringify(record));
+            if (!parsed) throw new Error('車両の定義を読み込めません');
+            const previous = inst.aircraftRecord;
+            if (previous && !previous.selega) st.previousId = previous.id;
+            inst.unloadAircraft();
+            inst.geofsExtrasBroadcastId = null;       // Extra Vehicles の設定を引き継がない
+            record.id = CFG.id;
+            record.selega = true;
+            inst.id = CFG.id;
+            inst.liveryId = null;
+            inst.fullPath = record.fullPath;
+            inst.aircraftRecord = record;
+            inst.init(parsed, onGround);
+            setActive(true);
+        } catch (err) {
+            console.error('[Selega]', err);
+            notify('バスを読み込めませんでした（詳しくは F12 のコンソール）');
+        } finally {
+            st.loading = false;
+        }
+    }
+
+    // マルチプレイ：同じスクリプトを入れている人には、バスの形で見える
+    let multiplayerUrl = null;
+    function registerForMultiplayer() {
+        if (!geofs.aircraftList) geofs.aircraftList = {};
+        if (geofs.aircraftList[CFG.id]) return;
+        if (!multiplayerUrl) multiplayerUrl = glbUrl(buildOutside());
+        geofs.aircraftList[CFG.id] = {
+            id: CFG.id, name: CFG.name, path: '', multiplayerFiles: multiplayerUrl + ',' + multiplayerUrl,
+            isPremium: false, community: false,
+        };
+    }
+
+    /* =================================================================
+     *  メニュー（Extra Vehicles の Ground Vehicles に追加）
+     * ================================================================= */
+    function menuEntry() {
+        const li = document.createElement('li');
+        li.setAttribute('data-selega', 'red');
+        const span = document.createElement('span');
+        span.textContent = CFG.name;
+        const note = document.createElement('small');
+        note.textContent = '遠州鉄道2000形風・新浜松表示';
+        note.style.cssText = 'display:block;line-height:10px;margin-bottom:15px;color:gray';
+        span.appendChild(note);
+        li.appendChild(span);
+        return li;
+    }
+
+    const startedAt = Date.now();
+    function addMenu() {
+        registerForMultiplayer();
+        if (document.querySelector('[data-selega]')) return;
+        const panel = document.querySelector('.geofs-extras-list');
+        if (panel) {
+            const categories = [...panel.querySelectorAll(':scope > li.geofs-list-collapsible-item')];
+            const title = (li) => (li.firstChild ? li.firstChild.textContent.trim() : '');
+            const ground = categories.find((li) => /^ground/i.test(title(li)));
+            const list = ground && ground.querySelector('ul');
+            if (list) { list.appendChild(menuEntry()); return; }
+            const about = categories.find((li) => /^about/i.test(title(li)));
+            if (!about) return;     // まだ一覧の読み込み中
+            const category = document.createElement('li');
+            category.className = 'geofs-list-collapsible-item';
+            category.textContent = 'Bus';
+            const sublist = document.createElement('ul');
+            sublist.className = 'geofs-collapsible';
+            sublist.appendChild(menuEntry());
+            category.appendChild(sublist);
+            panel.insertBefore(category, about);
+            return;
+        }
+        // Extra Vehicles が入っていない場合は、専用の Bus ボタンを作る
+        if (Date.now() - startedAt < 20000) return;
+        const button = document.querySelector('button[data-toggle-panel=".geofs-aircraft-list"]');
+        const aircraftList = document.querySelector('.geofs-aircraft-list');
+        if (!button || !aircraftList) return;
+        const busButton = button.cloneNode(true);
+        busButton.textContent = 'Bus';
+        busButton.removeAttribute('id');
+        busButton.setAttribute('data-toggle-panel', '.geofs-selega-list');
+        button.parentNode.insertBefore(busButton, button);
+        const busList = document.createElement('ul');
+        busList.className = 'geofs-list geofs-selega-list geofs-toggle-panel';
+        busList.appendChild(menuEntry());
+        aircraftList.parentNode.insertBefore(busList, aircraftList.nextSibling);
+    }
+
+    /* =================================================================
+     *  起動
+     * ================================================================= */
+    function start() {
+        const proto = geofs.aircraft.Aircraft.prototype;
+        // 前回このバスで終了した場合などに、GeoFSがこの番号を読み込もうとする
+        const load = proto.load;
+        proto.load = function (id, coords) {
+            if (String(id) === String(CFG.id)) return spawn(coords, 'red');
+            return load.apply(this, arguments);
+        };
+        // バスには簡易シャドウ用のファイルが無いので使わせない
+        const addShadow = proto.addShadow;
+        proto.addShadow = function () {
+            if (this.aircraftRecord && this.aircraftRecord.selega) return false;
+            return addShadow.apply(this, arguments);
+        };
+        // 次回起動時に GeoFS がこのバスの番号を読もうとしないよう、直前の機体として保存させる
+        if (typeof geofs.saveFlight === 'function') {
+            const saveFlight = geofs.saveFlight;
+            geofs.saveFlight = function () {
+                const inst = geofs.aircraft && geofs.aircraft.instance;
+                const record = inst && inst.aircraftRecord;
+                const mine = !!(record && record.selega);
+                if (mine) record.id = st.previousId;
+                try {
+                    return saveFlight.apply(this, arguments);
+                } finally {
+                    if (mine) record.id = CFG.id;
+                }
+            };
+        }
+        geofs.api.viewer.scene.preRender.addEventListener(() => {
+            try { frame(); } catch (e) { console.error('[Selega]', e); setActive(false); }
+        });
+        window.addEventListener('keydown', (e) => onKey(e, true), true);
+        window.addEventListener('keyup', (e) => onKey(e, false), true);
+        window.addEventListener('blur', () => { st.up = st.down = false; horn(false); });
+        document.addEventListener('click', (e) => {
+            if (!e.target.closest || !e.target.closest('[data-selega]')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            spawn(undefined, e.target.closest('[data-selega]').getAttribute('data-selega'));
+        }, true);
+        addMenu();
+        setInterval(addMenu, 1500);
+        console.info('[Selega] 準備できました');
+    }
+
+    window.__geofsSelega = { drive, spawn, state: st, config: CFG };
+
+    const waiting = setInterval(() => {
+        if (!(window.geofs && window.Cesium && geofs.aircraft && geofs.aircraft.Aircraft && geofs.aircraft.instance && geofs.api && geofs.api.viewer)) return;
+        clearInterval(waiting);
+        start();
+    }, 300);
+})();
