@@ -1,4 +1,4 @@
-# Hyp-ITN34
+# Selega,Ver.0.0-Entt forGeo ds
 claudeとチャットGPTが作った日野セレガのような違うもの。顔があまりにも遠州鉄道だったので開き直って遠鉄風カラーにしました。
 作者≠公開者　作者＝cloude、chatGPT.
 細かい操作方法は？マークを押してください。
